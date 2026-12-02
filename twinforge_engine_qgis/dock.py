@@ -27,6 +27,25 @@ LOG = "TwinForge Engine"
 FEATURE_LIMIT = 5000   # server cap of the signed features endpoint
 
 
+
+def raster_fallback(lyr) -> dict:
+    """Simple colours used only when the server cannot draw the QGIS style: the layer's own min and max."""
+    r = lyr.renderer()
+    lo = hi = None
+    try:
+        if hasattr(r, "classificationMin"):
+            lo, hi = r.classificationMin(), r.classificationMax()
+        elif hasattr(r, "contrastEnhancement") and r.contrastEnhancement() is not None:
+            ce = r.contrastEnhancement(); lo, hi = ce.minimumValue(), ce.maximumValue()
+    except Exception:
+        lo = hi = None
+    if lo is None or hi is None or not hi > lo:
+        st = lyr.dataProvider().bandStatistics(1); lo, hi = st.minimumValue, st.maximumValue
+    out = {"rescale": f"{lo:g},{hi:g}"}
+    if hasattr(r, "classificationMin"):
+        out["colormap_name"] = "terrain"
+    return out
+
 class TwinForgeDock(QDockWidget):
     def __init__(self, iface):
         super().__init__("TwinForge Engine")
@@ -247,9 +266,18 @@ class TwinForgeDock(QDockWidget):
         cog = src if is_cog(src) else to_cog(src)
         render = {}
         if lyr.bandCount() == 1:
-            stats = lyr.dataProvider().bandStatistics(1)
-            render = {"rescale": f"{stats.minimumValue:g},{stats.maximumValue:g}", "colormap_name": "viridis"}
-        return self.client.publish_raster(pid, name, lyr.name(), cog, render)
+            render = raster_fallback(lyr)
+        try:
+            qf = self.layer_qml(lyr)
+        except Exception:
+            qf = None
+        res = self.client.publish_raster(pid, name, lyr.name(), cog, render)
+        if self._send_qml(self.client, res["layer"]["id"], qf, lyr.name()):
+            try:
+                res["stream"]["urls"] = self.client.stream_link(res["layer"]["id"])["urls"]
+            except (NexusError, KeyError, TypeError):
+                pass
+        return res
 
     @staticmethod
     def layer_qml(lyr) -> tuple[str, dict[str, str]]:
@@ -260,7 +288,8 @@ class TwinForgeDock(QDockWidget):
         cats = C.Symbology | C.Labeling | C.Rendering | C.Diagrams
         doc = QDomDocument()
         lyr.exportNamedStyle(doc, QgsReadWriteContext(), cats)
-        return doc.toString(), {f.name(): server_name(f.name()) for f in lyr.fields()}
+        fields = lyr.fields() if hasattr(lyr, "fields") else []
+        return doc.toString(), {f.name(): server_name(f.name()) for f in fields}
 
     def _send_qml(self, client, lid: str, qml_fields, title: str) -> bool:
         if not qml_fields:

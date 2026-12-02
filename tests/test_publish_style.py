@@ -97,3 +97,31 @@ def test_server_refusal_falls_back_to_one_colour_and_logs_why(base, monkeypatch)
     assert r["layer"]["id"] == "L1" and len(SEEN["styles"]) == n0 + 2
     assert SEEN["styles"][-1]["renderer"] == "single" and SEEN["styles"][-1]["single"]["color"] == "#E67E22"
     assert any("test refusal" in m for m in logs) and any("Rule-based" in m for m in logs), logs
+
+
+def test_raster_sends_its_qgis_style_and_own_min_max(base, tmp_path, monkeypatch):
+    import numpy as np
+    from osgeo import gdal, osr
+    from qgis.core import QgsColorRampShader, QgsRasterLayer, QgsRasterShader, QgsSingleBandPseudoColorRenderer
+    from qgis.PyQt.QtGui import QColor
+    p = str(tmp_path / "dem.tif")
+    d = gdal.GetDriverByName("GTiff").Create(p, 64, 64, 1, gdal.GDT_Int16, ["TILED=YES"])
+    d.SetGeoTransform((100.9, 0.001, 0, 13.9, 0, -0.001)); s = osr.SpatialReference(); s.ImportFromEPSG(4326)
+    d.SetProjection(s.ExportToWkt()); d.GetRasterBand(1).WriteArray(np.linspace(-3, 342, 64 * 64).reshape(64, 64).astype("int16")); d = None
+    lyr = QgsRasterLayer(p, "N13E100", "gdal"); assert lyr.isValid()
+    sh = QgsColorRampShader(-3, 342); sh.setColorRampItemList([QgsColorRampShader.ColorRampItem(-3, QColor("#08306b")),
+                                                                 QgsColorRampShader.ColorRampItem(342, QColor("#5a3005"))])
+    rs = QgsRasterShader(); rs.setRasterShaderFunction(sh)
+    r = QgsSingleBandPseudoColorRenderer(lyr.dataProvider(), 1, rs); r.setClassificationMin(-3); r.setClassificationMax(342); lyr.setRenderer(r)
+    dk = dock_for(base); got = {}
+    import twinforge_engine_qgis.dock as D
+    monkeypatch.setattr(D, "to_cog", lambda src: src); monkeypatch.setattr(D, "is_cog", lambda src: True)
+
+    def fake(pid, name, title, cog, render):
+        got["render"] = render; return {"layer": {"id": "R1"}, "stream": {"urls": {"xyz": "http://x/s/a/xyz/R1/{z}/{x}/{y}.png"}}}
+    monkeypatch.setattr(dk.client, "publish_raster", fake)
+    res = dk._publish_one(lyr)
+    assert got["render"] == {"rescale": "-3,342", "colormap_name": "terrain"}
+    path, q = SEEN["qml"][-1]
+    assert path.endswith("/layers/R1/qgis-style") and "singlebandpseudocolor" in q["qml"] and "#08306b" in q["qml"]
+    assert res["layer"]["id"] == "R1"
