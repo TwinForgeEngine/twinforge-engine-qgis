@@ -3,6 +3,11 @@ from __future__ import annotations
 
 T = {
     "en": {
+        "some_failed": "{n} layer(s) not published:", "err_service": "{name} is a web service. Add it in TwinForge Map with Add layer, WMS / WMTS / XYZ: {url}",
+        "err_unsupported": "{name} cannot be read by QGIS for publishing.", "err_no_geometry": "{name} has no geometry. For a CSV or spreadsheet, set the X/Y or WKT columns when adding it to QGIS.",
+        "err_no_crs": "{name} has no coordinate reference system. Set one in Layer Properties, Source.", "err_unreadable": "{name} could not be read. Check that the file opens in QGIS.",
+        "err_too_big": "{name} is larger than 48 MB as GeoJSON. Save it as a GeoPackage and use Publish a GeoPackage file.", "err_no_extent": "{name} has no extent to publish.",
+        "err_empty_image": "{name} draws nothing at its extent. Check its style and visibility.",
         "server": "Server", "key": "Access token", "key_ph": "tft_ token from Account, API keys",
         "connect": "Connect", "forget": "Forget token", "not_connected": "Not connected",
         "project": "Project", "scene": "Engine scene (optional)", "scene_ph": "Scene id, for example scn_8f2c",
@@ -22,6 +27,11 @@ T = {
         "publish_task": "Publishing to TwinForge Engine", "fail": "Publishing failed. Please try again.",
     },
     "th": {
+        "some_failed": "เผยแพร่ไม่ได้ {n} เลเยอร์:", "err_service": "{name} เป็นเว็บเซอร์วิส เพิ่มได้ใน TwinForge Map ที่ เพิ่มเลเยอร์ แบบ WMS / WMTS / XYZ: {url}",
+        "err_unsupported": "QGIS อ่าน {name} เพื่อเผยแพร่ไม่ได้", "err_no_geometry": "{name} ไม่มีรูปทรงเรขาคณิต ถ้าเป็น CSV หรือสเปรดชีต ให้กำหนดคอลัมน์ X/Y หรือ WKT ตอนเพิ่มเข้า QGIS",
+        "err_no_crs": "{name} ไม่มีระบบพิกัด กำหนดได้ที่ Layer Properties หัวข้อ Source", "err_unreadable": "อ่าน {name} ไม่ได้ ตรวจว่าไฟล์เปิดใน QGIS ได้",
+        "err_too_big": "{name} ใหญ่เกิน 48 MB เมื่อเป็น GeoJSON ให้บันทึกเป็น GeoPackage แล้วใช้ เผยแพร่ไฟล์ GeoPackage", "err_no_extent": "{name} ไม่มีขอบเขตให้เผยแพร่",
+        "err_empty_image": "{name} ไม่แสดงอะไรในขอบเขตของเลเยอร์ ตรวจสไตล์และการแสดงผล",
         "server": "เซิร์ฟเวอร์", "key": "โทเค็นการเข้าถึง", "key_ph": "โทเค็น tft_ จากหน้าบัญชี เมนู API keys",
         "connect": "เชื่อมต่อ", "forget": "ลืมโทเค็น", "not_connected": "ยังไม่ได้เชื่อมต่อ",
         "project": "โครงการ", "scene": "ฉากใน Engine (ไม่บังคับ)", "scene_ph": "รหัสฉาก เช่น scn_8f2c",
@@ -41,6 +51,11 @@ T = {
         "publish_task": "เผยแพร่ไปยัง TwinForge Engine", "fail": "เผยแพร่ไม่สำเร็จ ลองอีกครั้ง",
     },
     "ja": {
+        "some_failed": "{n} 件のレイヤーを公開できませんでした:", "err_service": "{name} は Web サービスです。TwinForge Map のレイヤー追加で WMS / WMTS / XYZ として追加してください: {url}",
+        "err_unsupported": "{name} は公開用に QGIS で読み込めません。", "err_no_geometry": "{name} にはジオメトリがありません。CSV や表計算ファイルは、QGIS に追加するときに X/Y または WKT の列を指定してください。",
+        "err_no_crs": "{name} には座標参照系がありません。レイヤープロパティのソースで設定してください。", "err_unreadable": "{name} を読み込めませんでした。QGIS でファイルが開けるか確認してください。",
+        "err_too_big": "{name} は GeoJSON にすると 48 MB を超えます。GeoPackage として保存し、GeoPackage ファイルを公開 を使ってください。", "err_no_extent": "{name} には公開できる範囲がありません。",
+        "err_empty_image": "{name} は範囲内に何も描画されません。スタイルと表示設定を確認してください。",
         "server": "サーバー", "key": "アクセストークン", "key_ph": "アカウントの API keys で作成した tft_ トークン",
         "connect": "接続", "forget": "トークンを削除", "not_connected": "未接続",
         "project": "プロジェクト", "scene": "Engine のシーン（任意）", "scene_ph": "シーン ID（例: scn_8f2c）",
@@ -111,7 +126,12 @@ def lang() -> str:
 
 def tr(key: str, **kw) -> str:
     s = T[lang()].get(key) or T["en"][key]
-    return s.format(**kw) if kw else s
+    return s.format_map(_Blank(kw)) if kw else s
+
+
+class _Blank(dict):
+    def __missing__(self, k):
+        return ""
 
 
 def err_text(code: str) -> str:

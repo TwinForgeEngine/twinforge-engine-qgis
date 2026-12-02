@@ -13,8 +13,9 @@ def to_cog(src_path: str, dst_path: str | None = None) -> str:
         from rio_cogeo.profiles import cog_profiles
         cog_translate(src_path, dst, cog_profiles.get("deflate"), quiet=True, overview_resampling="average")
         return dst
-    except ImportError:
-        pass
+    except Exception:   # not installed, or its own GDAL cannot read this format: QGIS's GDAL does it
+        if os.path.exists(dst):
+            os.remove(dst)
     from osgeo import gdal
     gdal.UseExceptions()
     gdal.Translate(dst, src_path, format="COG", creationOptions=["COMPRESS=DEFLATE", "BLOCKSIZE=512", "OVERVIEWS=AUTO", "RESAMPLING=AVERAGE"])

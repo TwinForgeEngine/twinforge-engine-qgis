@@ -5,7 +5,7 @@ qgisMaximumVersion=4.99
 supportsQt6=True
 description=Publish QGIS layers to TwinForge Engine and add TwinForge Engine layers to QGIS, using a TwinForge Engine access token.
 about=Connect with a tft_ access token from your TwinForge Engine account (Account, API keys) that has gis:read, and gis:publish if you want to publish. Choose a project, tick vector or raster layers and publish them to the TwinForge Engine PostGIS workspace. Classes, colours, legend, labels and pop-up fields travel with each vector layer; rasters are converted to Cloud Optimized GeoTIFF on your computer before upload. A GeoPackage file can be published as it is, with all its layers. Published layers can then be added in TwinForge Map, in a TwinForge Engine scene and in TwinForge Canvas dashboards. Layers that are already in TwinForge Engine can be added back into QGIS. The token is kept in the QGIS authentication database, never in project files. Interface in English, Thai and Japanese. Requires a TwinForge Engine account (https://twinforgeengine.online).
-version=0.2.7
+version=0.2.8
 author=TwinForge Engine
 email=support@twinforgeengine.online
 homepage=https://twinforgeengine.online/qgis-plugin/
@@ -20,6 +20,7 @@ hasProcessingProvider=no
 server=False
 icon=icon.png
 changelog=
+    0.2.8 Every layer type: vector layers from any source (files, databases, web feature services, CSV with X/Y or WKT, scratch and virtual layers) in any CRS; rasters from any GDAL format, with custom CRSs warped to EPSG:4326; mesh, point cloud and vector tile layers are published as an image drawn with their QGIS style. Web map services are pointed to TwinForge Map. One layer that cannot be published no longer stops the others, and the message says why.
     0.2.7 Raster colours: a published raster also sends its QGIS style, so TwinForge Engine Map draws it with the same colour ramp, min and max, no data and opacity as in QGIS. Without the style, the layer's own min and max are used.
     0.2.6 Exact styling: each published vector layer also sends its QGIS style (QML), and TwinForge Engine draws it with QGIS Server exactly as in QGIS.
     0.2.5 GeoPackage: publish a GeoPackage file as it is: every layer with its stored QGIS style, uploaded in resumable 8 MB parts. The layer list refreshes after each publish.

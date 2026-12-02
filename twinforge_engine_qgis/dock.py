@@ -15,6 +15,7 @@ from qgis.PyQt.QtWidgets import (QApplication, QCheckBox, QComboBox, QDockWidget
 from . import keystore
 from .core.client import DEFAULT_BASE, NexusClient, NexusError, safe_layer_name
 from .core.cog import is_cog, to_cog
+from .core.prepare import PrepError, image_cog, kind as layer_kind, raster_cog, service_url, vector_geojson
 from .core.style_export import export_style, minimal_style, server_fields, server_name
 from .i18n import tr
 
@@ -139,7 +140,7 @@ class TwinForgeDock(QDockWidget):
     def refresh_layers(self):
         self.layers.clear()
         for lyr in QgsProject.instance().mapLayers().values():
-            if lyr.type() not in (Qgis.LayerType.Vector, Qgis.LayerType.Raster):
+            if layer_kind(lyr) == "unsupported":
                 continue
             if lyr.customProperty("twinforge/remote"):
                 continue   # layers added from TwinForge Engine are not published back
@@ -214,15 +215,7 @@ class TwinForgeDock(QDockWidget):
         return out
 
     def _export_vector(self, lyr: QgsVectorLayer) -> bytes:
-        out = os.path.join(tempfile.mkdtemp(prefix="tf_pub_"), "layer.geojson")
-        opt = QgsVectorFileWriter.SaveVectorOptions()
-        opt.driverName = "GeoJSON"
-        opt.fileEncoding = "UTF-8"
-        opt.layerOptions = ["RFC7946=YES", "COORDINATE_PRECISION=7"]
-        opt.ct = QgsCoordinateTransform(lyr.crs(), QgsCoordinateReferenceSystem("EPSG:4326"), QgsProject.instance())
-        QgsVectorFileWriter.writeAsVectorFormatV3(lyr, out, QgsCoordinateTransformContext(), opt)
-        with open(out, "rb") as fh:
-            return fh.read()
+        return vector_geojson(lyr)
 
     def _publish_one(self, lyr) -> dict:
         assert self.client is not None
@@ -262,8 +255,16 @@ class TwinForgeDock(QDockWidget):
                 except NexusError:
                     pass
             return res
-        src = lyr.source()
-        cog = src if is_cog(src) else to_cog(src)
+        k = layer_kind(lyr)
+        if k == "service":
+            raise PrepError("err_service", service_url(lyr))
+        if k == "image":   # mesh, point cloud, vector tiles, other raster providers: drawn with their QGIS style
+            cog = image_cog(lyr)
+            QgsMessageLog.logMessage(f"{lyr.name()}: published as an image drawn with its QGIS style", LOG, Qgis.MessageLevel.Info)
+            return self.client.publish_raster(pid, name, lyr.name(), cog, {})
+        if k != "raster":
+            raise PrepError("err_unsupported", lyr.providerType())
+        cog = raster_cog(lyr)
         render = {}
         if lyr.bandCount() == 1:
             render = raster_fallback(lyr)
@@ -403,7 +404,10 @@ class TwinForgeDock(QDockWidget):
         def run(task):
             res = []
             for i, lyr in enumerate(todo):
-                res.append(self._publish_one(lyr))
+                try:
+                    res.append(self._publish_one(lyr))
+                except (PrepError, NexusError) as e:   # one layer never stops the others
+                    res.append({"error": e, "title": lyr.name()})
                 task.setProgress(100 * (i + 1) / len(todo))
             return res
 
@@ -413,6 +417,14 @@ class TwinForgeDock(QDockWidget):
             if exc:
                 QgsMessageLog.logMessage(f"publish failed: {type(exc).__name__}: {getattr(exc, 'code', '')} {getattr(exc, 'message', '') or exc}", LOG, Qgis.MessageLevel.Warning)
                 return self.say(exc.text if isinstance(exc, NexusError) else tr("fail"), Qgis.MessageLevel.Warning)
+            bad = [r for r in res if "error" in r]
+            for r in bad:
+                e = r["error"]
+                QgsMessageLog.logMessage(f"{r['title']}: not published ({getattr(e, 'code', '')} {getattr(e, 'detail', '') or getattr(e, 'message', '')})",
+                                         LOG, Qgis.MessageLevel.Warning)
+            res = [r for r in res if "error" not in r]
+            if not res:
+                return self.say(self._err_text(bad[0]), Qgis.MessageLevel.Warning)
             last = res[-1]
             self.last_layer_id = last["layer"]["id"]
             self.last_urls = last["stream"]["urls"]
@@ -422,6 +434,8 @@ class TwinForgeDock(QDockWidget):
                 for r in res:
                     self.client.bind(r["layer"]["id"], self.scene.text().strip())
             msg = tr("published", n=len(res))
+            if bad:
+                msg += "\n" + tr("some_failed", n=len(bad)) + " " + self._err_text(bad[0])
             if reduced:
                 msg += "\n" + tr("reduced", n=len(reduced))
             self.say(msg)
@@ -430,6 +444,13 @@ class TwinForgeDock(QDockWidget):
         task = QgsTask.fromFunction(tr("publish_task"), run, on_finished=done)
         QgsApplication.taskManager().addTask(task)
         self._task = task
+
+    @staticmethod
+    def _err_text(r: dict) -> str:
+        e = r["error"]
+        if isinstance(e, PrepError):
+            return tr(e.code, name=r["title"], url=e.detail if e.code == "err_service" else "")
+        return f"{r['title']}: {e.text}"
 
     def on_open(self):
         if not (self.client and self.last_layer_id and self.scene.text().strip()):

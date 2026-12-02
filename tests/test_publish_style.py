@@ -115,7 +115,8 @@ def test_raster_sends_its_qgis_style_and_own_min_max(base, tmp_path, monkeypatch
     r = QgsSingleBandPseudoColorRenderer(lyr.dataProvider(), 1, rs); r.setClassificationMin(-3); r.setClassificationMax(342); lyr.setRenderer(r)
     dk = dock_for(base); got = {}
     import twinforge_engine_qgis.dock as D
-    monkeypatch.setattr(D, "to_cog", lambda src: src); monkeypatch.setattr(D, "is_cog", lambda src: True)
+    import twinforge_engine_qgis.core.cog as CG
+    monkeypatch.setattr(CG, "to_cog", lambda src, dst=None: src); monkeypatch.setattr(CG, "is_cog", lambda src: True)
 
     def fake(pid, name, title, cog, render):
         got["render"] = render; return {"layer": {"id": "R1"}, "stream": {"urls": {"xyz": "http://x/s/a/xyz/R1/{z}/{x}/{y}.png"}}}
@@ -125,3 +126,19 @@ def test_raster_sends_its_qgis_style_and_own_min_max(base, tmp_path, monkeypatch
     path, q = SEEN["qml"][-1]
     assert path.endswith("/layers/R1/qgis-style") and "singlebandpseudocolor" in q["qml"] and "#08306b" in q["qml"]
     assert res["layer"]["id"] == "R1"
+
+
+def test_layers_that_cannot_be_stored_say_why(base, tmp_path):
+    from qgis.core import QgsRasterLayer, QgsVectorLayer
+    from twinforge_engine_qgis.core.prepare import PrepError
+    dk = dock_for(base)
+    w = QgsRasterLayer("crs=EPSG:3857&format=image/png&layers=a&styles=&url=https://example.com/wms", "Town WMS", "wms")
+    csv = tmp_path / "t.csv"; csv.write_text("a,b\n1,2\n")
+    t = QgsVectorLayer(f"file://{csv}?type=csv&geomType=none", "Table", "delimitedtext")
+    for lyr, code in ((w, "err_service"), (t, "err_no_geometry")):
+        with pytest.raises(PrepError) as e:
+            dk._publish_one(lyr)
+        assert e.value.code == code
+        msg = dk._err_text({"error": e.value, "title": lyr.name()})
+        assert lyr.name() in msg and "\u00b7" not in msg
+    assert "https://example.com/wms" in dk._err_text({"error": PrepError("err_service", "https://example.com/wms"), "title": "W"})
