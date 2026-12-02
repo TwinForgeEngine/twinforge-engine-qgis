@@ -12,7 +12,7 @@ from typing import Any
 KEY_RE = re.compile(r"^tft_[A-Za-z0-9_-]{40,50}$")
 DEFAULT_BASE = "https://twinforgeengine.online"
 
-VERSION = "0.2.5"
+VERSION = "0.2.6"
 
 
 def _qgis_available() -> bool:
@@ -146,6 +146,11 @@ class NexusClient:
     def stream_link(self, layer_id: str) -> dict[str, Any]:
         """Fresh signed links (about 1 hour) for one layer: mvt / features / xyz / style / legend."""
         return self._req("POST", "/api/v1/gis/stream-tokens", json.dumps({"layerId": layer_id}).encode(), "application/json")
+
+    def put_qgis_style(self, layer_id: str, qml: str, fields: dict[str, str]) -> dict[str, Any]:
+        """The layer's own QGIS style (QML). TwinForge Engine then draws it with QGIS Server, exactly as in QGIS (urls.render)."""
+        return self._req("PUT", f"/api/v1/gis/layers/{layer_id}/qgis-style",
+                         json.dumps({"qml": qml, "fields": fields}, ensure_ascii=False).encode(), "application/json")
 
     def layers(self, project_id: str) -> list[dict[str, Any]]:
         return self._req("GET", f"/api/v1/gis/projects/{project_id}/layers")["layers"]

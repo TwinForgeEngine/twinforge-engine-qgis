@@ -15,7 +15,7 @@ from qgis.PyQt.QtWidgets import (QApplication, QCheckBox, QComboBox, QDockWidget
 from . import keystore
 from .core.client import DEFAULT_BASE, NexusClient, NexusError, safe_layer_name
 from .core.cog import is_cog, to_cog
-from .core.style_export import export_style, minimal_style, server_fields
+from .core.style_export import export_style, minimal_style, server_fields, server_name
 from .i18n import tr
 
 PRIMARY = ("QPushButton{background:#2BB59A;color:#04201A;border:0;border-radius:6px;padding:7px 12px;font-weight:600}"
@@ -225,14 +225,24 @@ class TwinForgeDock(QDockWidget):
             for x in style.get("reduced", []):
                 QgsMessageLog.logMessage(f"{lyr.name()}: style: {x}", LOG, Qgis.MessageLevel.Info)
             try:
-                return self.client.publish_vector(pid, name, lyr.name(), data, style)
+                qf = self.layer_qml(lyr)
+            except Exception:
+                qf = None
+            try:
+                res = self.client.publish_vector(pid, name, lyr.name(), data, style)
             except NexusError as e:
                 if e.code != "style_invalid":
                     raise
                 QgsMessageLog.logMessage(f"{lyr.name()}: server refused the style ({e.message}); publishing with one colour.",
                                          LOG, Qgis.MessageLevel.Warning)
-                return self.client.publish_vector(pid, name, lyr.name(), data,
-                                                  minimal_style(style, f"Server refused the style: {e.message}"))
+                res = self.client.publish_vector(pid, name, lyr.name(), data,
+                                                 minimal_style(style, f"Server refused the style: {e.message}"))
+            if self._send_qml(self.client, res["layer"]["id"], qf, lyr.name()):
+                try:
+                    res["stream"]["urls"] = self.client.stream_link(res["layer"]["id"])["urls"]
+                except NexusError:
+                    pass
+            return res
         src = lyr.source()
         cog = src if is_cog(src) else to_cog(src)
         render = {}
@@ -241,11 +251,34 @@ class TwinForgeDock(QDockWidget):
             render = {"rescale": f"{stats.minimumValue:g},{stats.maximumValue:g}", "colormap_name": "viridis"}
         return self.client.publish_raster(pid, name, lyr.name(), cog, render)
 
+    @staticmethod
+    def layer_qml(lyr) -> tuple[str, dict[str, str]]:
+        """QML of the layer's symbology and labels, plus QGIS field name -> TwinForge Engine column name."""
+        from qgis.core import QgsMapLayer, QgsReadWriteContext
+        from qgis.PyQt.QtXml import QDomDocument
+        C = QgsMapLayer.StyleCategory
+        cats = C.Symbology | C.Labeling | C.Rendering | C.Diagrams
+        doc = QDomDocument()
+        lyr.exportNamedStyle(doc, QgsReadWriteContext(), cats)
+        return doc.toString(), {f.name(): server_name(f.name()) for f in lyr.fields()}
+
+    def _send_qml(self, client, lid: str, qml_fields, title: str) -> bool:
+        if not qml_fields:
+            return False
+        try:
+            client.put_qgis_style(lid, *qml_fields)
+            return True
+        except Exception as e:  # never fails the publish itself
+            QgsMessageLog.logMessage(f"{title}: QGIS style not stored for exact rendering ({getattr(e, 'code', '')} {getattr(e, 'message', '') or e})",
+                                     LOG, Qgis.MessageLevel.Warning)
+            return False
+
     # -------------------------------------------------------------- GeoPackage file, all layers, chunked upload
     def gpkg_plan(self, path: str, taken=()) -> list[dict]:
         """Layers with geometry in the file, each with its own QGIS style (the one stored in the GeoPackage, if any)."""
         from qgis.core import QgsProviderRegistry
         plan, used = [], set(taken)
+        self._gpkg_qml = {}
         try:
             subs = QgsProviderRegistry.instance().querySublayers(path)
             vec = getattr(getattr(Qgis, "LayerType", None), "Vector", 0)
@@ -272,6 +305,10 @@ class TwinForgeDock(QDockWidget):
             while name in used:
                 name = f"{base}_{k}"; k += 1
             used.add(name)
+            try:
+                self._gpkg_qml[name] = self.layer_qml(lyr)
+            except Exception:
+                pass
             plan.append({"source": n, "name": name, "title": n, "style": style})
         return plan
 
@@ -290,12 +327,16 @@ class TwinForgeDock(QDockWidget):
         plan = self.gpkg_plan(path, taken)
         if not plan:
             return self.say(tr("gpkg_none"), Qgis.MessageLevel.Warning)
-        pid = self.project.currentData(); client = self.client
+        pid = self.project.currentData(); client = self.client; qml = dict(self._gpkg_qml)
         self.publish_btn.setEnabled(False); self.gpkg_btn.setEnabled(False); self.progress.setVisible(True); self.progress.setRange(0, 100)
 
         def run(task):
             uid = client.gpkg_upload(pid, path, progress=lambda f: task.setProgress(90 * f), cancelled=task.isCanceled)
-            return client.gpkg_import(uid, plan, progress=lambda f: task.setProgress(90 + 10 * f))
+            res = client.gpkg_import(uid, plan, progress=lambda f: task.setProgress(90 + 10 * f))
+            for r in res["results"]:
+                if r.get("ok"):
+                    self._send_qml(client, r["layer"]["id"], qml.get(r.get("name")), r.get("source") or "")
+            return res
 
         def done(exc, res=None):
             self.publish_btn.setEnabled(True); self.gpkg_btn.setEnabled(True); self.progress.setVisible(False)

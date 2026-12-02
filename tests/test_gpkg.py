@@ -13,7 +13,7 @@ from qgis.core import (QgsApplication, QgsCategorizedSymbolRenderer, QgsCoordina
                        QgsRendererCategory, QgsVectorFileWriter, QgsVectorLayer)
 from twinforge_engine_qgis.core.client import NexusClient  # noqa: E402
 
-S = {"data": b"", "size": 0, "mismatch_once": True, "imported": [], "layers": [], "puts": 0, "keeps": []}
+S = {"data": b"", "size": 0, "mismatch_once": True, "imported": [], "layers": [], "puts": 0, "keeps": [], "qml": []}
 
 
 class H(BaseHTTPRequestHandler):
@@ -35,7 +35,10 @@ class H(BaseHTTPRequestHandler):
                 {"ok": True, "source": w["source"], "name": w["name"], "layer": {"id": f"L{i}"}, "styleReduced": [], "stream": {"urls": {"mvt": "http://x/mvt"}}}]})
         self._send(404, {"detail": "no"})
     def do_PUT(self):
-        b = self._body(); off = int(parse_qs(urlparse(self.path).query)["offset"][0]); S["puts"] += 1
+        b = self._body()
+        if urlparse(self.path).path.endswith("/qgis-style"):
+            S["qml"].append(json.loads(b)); return self._send(200, {"render": True})
+        off = int(parse_qs(urlparse(self.path).query)["offset"][0]); S["puts"] += 1
         if S["mismatch_once"] and off > 0:
             S["mismatch_once"] = False
             return self._send(409, {"detail": "offset"}, "offset_mismatch")
@@ -99,4 +102,6 @@ def test_upload_resumes_and_layer_list_fills(base):
     assert S["data"] == Path(path).read_bytes() and S["puts"] >= 3      # 4 KiB chunks, one 409 resumed
     assert {w["source"] for w in S["imported"]} == {"Buildings", "Road lines"} and S["keeps"] == [True, False]
     assert d.remote.count() == 2 and "Road lines" in d.remote.item(1).text() + d.remote.item(0).text()
+    assert len(S["qml"]) == 2 and all(q["qml"].lstrip().startswith("<!DOCTYPE qgis") for q in S["qml"])
+    assert any(q["fields"].get("Road Type") == "road_type" for q in S["qml"])
     assert d.last_error is None and d.url.text() == "http://x/mvt"
