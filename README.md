@@ -10,6 +10,12 @@ Guide and download: https://twinforgeengine.online/qgis-plugin/
 - On the first connection with `gis:publish`, creates your own project (My layers).
 - Publishes vector layers as GeoJSON (EPSG:4326) with classes, colours, legend, labels and pop-up fields,
   and rasters as Cloud Optimized GeoTIFF (converted on your computer).
+- Sends each layer's QGIS style too, so TwinForge Engine draws it with QGIS Server exactly as in QGIS: single symbol,
+  categorized, graduated, rule-based, data-defined colours, heatmap, cluster, displacement, inverted polygons, SVG and image
+  markers (embedded in the style), labels, opacity and blending; rasters with pseudocolor, gray, multiband, paletted and
+  hillshade renderers, their min/max, no-data and opacity. For the 3D scene, colours QGIS computes per feature (rules,
+  expressions, more than 64 classes) are stored with the data.
+- Publishing runs in the background (progress and Cancel); uploads are streamed, retried and, for big layers, sent in parts.
 - Published layers can be added in TwinForge Map, in TwinForge Engine scenes and in TwinForge Canvas.
 - Adds layers that are already in TwinForge Engine back into QGIS through signed links (about 1 hour).
 - Interface in English, Thai and Japanese (follows the QGIS language).

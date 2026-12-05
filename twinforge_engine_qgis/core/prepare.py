@@ -54,6 +54,37 @@ def service_url(lyr: QgsMapLayer) -> str:
 
 
 # ------------------------------------------------------------------ vector
+def vector_file(lyr: QgsVectorLayer, driver: str = "GeoJSON", feedback=None, layer_name: str = "layer") -> str:
+    """Writes the layer as EPSG:4326 GeoJSON or GeoPackage; returns the path. Can run in a QgsTask on a clone of the layer."""
+    if not lyr.isValid():
+        raise PrepError("err_unreadable", lyr.source())
+    if not lyr.isSpatial():
+        raise PrepError("err_no_geometry")
+    if not lyr.crs().isValid():
+        raise PrepError("err_no_crs")
+    ext = ".geojson" if driver == "GeoJSON" else ".gpkg"
+    out = os.path.join(tempfile.mkdtemp(prefix="tf_pub_"), "layer" + ext)
+    opt = QgsVectorFileWriter.SaveVectorOptions()
+    opt.driverName = driver; opt.fileEncoding = "UTF-8"
+    if driver == "GeoJSON":
+        opt.layerOptions = ["RFC7946=YES", "COORDINATE_PRECISION=7", "WRITE_NAME=NO"]
+    else:
+        opt.layerName = layer_name
+    opt.ct = QgsCoordinateTransform(lyr.crs(), QgsCoordinateReferenceSystem("EPSG:4326"), QgsCoordinateTransformContext())
+    if feedback is not None:
+        try:
+            opt.feedback = feedback
+        except Exception:
+            pass
+    res = QgsVectorFileWriter.writeAsVectorFormatV3(lyr, out, QgsCoordinateTransformContext(), opt)
+    code = res[0] if isinstance(res, tuple) else res
+    if feedback is not None and feedback.isCanceled():
+        raise PrepError("err_cancelled")
+    if code != QgsVectorFileWriter.WriterError.NoError or not os.path.exists(out):
+        raise PrepError("err_unreadable", str(res[1] if isinstance(res, tuple) and len(res) > 1 else res))
+    return out
+
+
 def vector_geojson(lyr: QgsVectorLayer) -> bytes:
     if not lyr.isValid():
         raise PrepError("err_unreadable", lyr.source())
@@ -87,15 +118,40 @@ def gdal_source(lyr: QgsRasterLayer) -> str:
     return src.split("|")[0] if "|" in src and not src.upper().startswith(("NETCDF:", "HDF")) else src
 
 
+def overview_resampling(lyr: QgsRasterLayer) -> str:
+    """Overviews built the way QGIS draws the layer when zoomed out: class rasters (paletted, exact colours) and
+    QGIS's default nearest neighbour keep pixel values; bilinear / cubic zoomed-out resampling averages."""
+    try:
+        r = lyr.renderer()
+        if r is not None and r.type() == "paletted":
+            return "NEAREST"
+        if r is not None and r.type() == "singlebandpseudocolor":
+            fn = r.shader().rasterShaderFunction()
+            if int(fn.colorRampType()) == 2:    # Exact
+                return "NEAREST"
+        rf = lyr.resampleFilter()
+        if rf is not None and rf.zoomedOutResampler() is not None:
+            return "AVERAGE"
+    except Exception:
+        pass
+    return "NEAREST"
+
+
 def raster_cog(lyr: QgsRasterLayer) -> str:
+    return raster_cog_from(gdal_source(lyr), lyr.isValid(), lyr.crs().isValid(), _std_crs(lyr.crs()), lyr.crs().authid(),
+                           lyr.crs().toWkt(), overview_resampling(lyr))
+
+
+def raster_cog_from(src: str, valid: bool, crs_valid: bool, std: bool, authid: str, wkt: str, resampling: str = "AVERAGE",
+                    callback=None) -> str:
+    """Thread-safe: works on the file path and plain values captured from the layer on the main thread."""
     from osgeo import gdal
     from .cog import is_cog, to_cog
     gdal.UseExceptions()
-    if not lyr.isValid():
-        raise PrepError("err_unreadable", lyr.source())
-    if not lyr.crs().isValid():
+    if not valid:
+        raise PrepError("err_unreadable", src)
+    if not crs_valid:
         raise PrepError("err_no_crs")
-    src = gdal_source(lyr)
     try:
         ds = gdal.Open(src)
     except Exception as e:
@@ -104,16 +160,19 @@ def raster_cog(lyr: QgsRasterLayer) -> str:
         raise PrepError("err_unreadable", src)
     no_srs = not (ds.GetProjection() or ds.GetGCPProjection())   # e.g. PNG/JPG + world file: the CRS set in QGIS is used
     ds = None
-    if no_srs or not _std_crs(lyr.crs()):   # custom or unnamed CRS: warp to EPSG:4326 so every renderer reads it
+    if no_srs or not std:   # custom or unnamed CRS: warp to EPSG:4326 so every renderer reads it
         work = os.path.join(tempfile.mkdtemp(prefix="tf_warp_"), "src.tif")
         try:
-            gdal.Warp(work, src, format="GTiff", dstSRS="EPSG:4326" if not _std_crs(lyr.crs()) else lyr.crs().authid(), srcSRS=lyr.crs().toWkt(),
+            gdal.Warp(work, src, format="GTiff", dstSRS="EPSG:4326" if not std else authid, srcSRS=wkt,
+                      resampleAlg="near" if resampling == "NEAREST" else "bilinear",
                       creationOptions=["TILED=YES", "COMPRESS=DEFLATE", "BIGTIFF=IF_SAFER"], multithread=True)
-            return to_cog(work)
+            return to_cog(work, resampling=resampling, callback=callback)
         except Exception as e:
             raise PrepError("err_unreadable", str(e))
     try:
-        return src if os.path.isfile(src) and is_cog(src) else to_cog(src)
+        if os.path.isfile(src) and is_cog(src) and resampling != "NEAREST":
+            return src
+        return to_cog(src, resampling=resampling, callback=callback)
     except Exception as e:
         raise PrepError("err_unreadable", str(e))
 

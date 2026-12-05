@@ -90,7 +90,8 @@ def test_server_refusal_falls_back_to_one_colour_and_logs_why(base, monkeypatch)
     class _Log:
         @staticmethod
         def logMessage(m, tag="", level=None): logs.append(m)
-    monkeypatch.setattr(D, "QgsMessageLog", _Log)
+    import twinforge_engine_qgis.core.publisher as PB
+    monkeypatch.setattr(D, "QgsMessageLog", _Log); monkeypatch.setattr(PB, "QgsMessageLog", _Log)
     SEEN["refuse_next"] = 1; n0 = len(SEEN["styles"])
     lyr = T.layer("line"); lyr.setRenderer(T._rule_renderer("line", [("length($geometry) > 10", "#E67E22")]))
     r = dock_for(base)._publish_one(lyr)
@@ -116,13 +117,14 @@ def test_raster_sends_its_qgis_style_and_own_min_max(base, tmp_path, monkeypatch
     dk = dock_for(base); got = {}
     import twinforge_engine_qgis.dock as D
     import twinforge_engine_qgis.core.cog as CG
-    monkeypatch.setattr(CG, "to_cog", lambda src, dst=None: src); monkeypatch.setattr(CG, "is_cog", lambda src: True)
+    monkeypatch.setattr(CG, "to_cog", lambda src, dst=None, **kw: src); monkeypatch.setattr(CG, "is_cog", lambda src: True)
 
-    def fake(pid, name, title, cog, render):
+    def fake(pid, name, title, cog, render, feedback=None):
         got["render"] = render; return {"layer": {"id": "R1"}, "stream": {"urls": {"xyz": "http://x/s/a/xyz/R1/{z}/{x}/{y}.png"}}}
     monkeypatch.setattr(dk.client, "publish_raster", fake)
     res = dk._publish_one(lyr)
-    assert got["render"] == {"rescale": "-3,342", "colormap_name": "terrain"}
+    assert got["render"]["rescale"] == "-3,342" and got["render"]["colormap_name"] == "terrain"
+    assert got["render"]["legend"]["renderer"] == "graduated" and got["render"]["legend"]["ranges"][-1]["color"] == "#5A3005"
     path, q = SEEN["qml"][-1]
     assert path.endswith("/layers/R1/qgis-style") and "singlebandpseudocolor" in q["qml"] and "#08306b" in q["qml"]
     assert res["layer"]["id"] == "R1"
@@ -142,3 +144,38 @@ def test_layers_that_cannot_be_stored_say_why(base, tmp_path):
         msg = dk._err_text({"error": e.value, "title": lyr.name()})
         assert lyr.name() in msg and "\u00b7" not in msg
     assert "https://example.com/wms" in dk._err_text({"error": PrepError("err_service", "https://example.com/wms"), "title": "W"})
+
+
+def _wait_task(dk, secs=60):
+    import time
+    t0 = time.time()
+    while time.time() - t0 < secs:
+        QgsApplication.processEvents()
+        if not dk._task_running() and not dk.cancel_btn.isVisibleTo(dk):
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def test_panel_publishes_in_background_and_ui_stays_responsive(base):
+    dk = dock_for(base); dk.scopes = ["gis:read", "gis:publish"]
+    said = []; dk.say = lambda m, *a, **k: said.append(m)
+    dk.refresh_remote = lambda *a, **k: None
+    a = T.layer("poly"); b = T.layer("line")
+    dk.on_publish([a, b])
+    assert dk._task_running() or said, "a task is started"
+    assert dk.cancel_btn.isVisibleTo(dk) or said
+    dk.on_publish([a])                       # second click while busy: refused, nothing crashes
+    assert _wait_task(dk)
+    assert any("2" in m for m in said), said
+    assert dk.publish_btn.isEnabled()
+
+
+def test_panel_cancel_never_crashes(base):
+    dk = dock_for(base); dk.scopes = ["gis:read", "gis:publish"]
+    said = []; dk.say = lambda m, *a, **k: said.append(m)
+    dk.refresh_remote = lambda *a, **k: None
+    dk.on_publish([T.layer("poly") for _ in range(4)])
+    dk.on_cancel()
+    assert _wait_task(dk)
+    assert said and dk.publish_btn.isEnabled()

@@ -3,20 +3,22 @@ from __future__ import annotations
 
 import os
 import tempfile
+import traceback
 import webbrowser
 from urllib.parse import quote
 
 from qgis.core import (Qgis, QgsApplication, QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsCoordinateTransformContext,
-                       QgsMapLayer, QgsMessageLog, QgsProject, QgsRasterLayer, QgsTask, QgsVectorFileWriter, QgsVectorLayer)
+                       QgsMapLayer, QgsMessageLog, QgsProject, QgsRasterLayer, QgsTask, QgsVectorLayer)
 from qgis.PyQt.QtCore import Qt, QTimer
 from qgis.PyQt.QtWidgets import (QApplication, QCheckBox, QComboBox, QDockWidget, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
                                  QListWidget, QListWidgetItem, QProgressBar, QPushButton, QScrollArea, QVBoxLayout, QWidget)
 
 from . import keystore
 from .core.client import DEFAULT_BASE, NexusClient, NexusError, safe_layer_name
-from .core.cog import is_cog, to_cog
-from .core.prepare import PrepError, image_cog, kind as layer_kind, raster_cog, service_url, vector_geojson
-from .core.style_export import export_style, minimal_style, server_fields, server_name
+from .core import publisher
+from .core.prepare import PrepError, kind as layer_kind
+from .core.qml_fix import fix_qml
+from .core.style_export import export_style
 from .i18n import tr
 
 PRIMARY = ("QPushButton{background:#2BB59A;color:#04201A;border:0;border-radius:6px;padding:7px 12px;font-weight:600}"
@@ -29,23 +31,70 @@ FEATURE_LIMIT = 5000   # server cap of the signed features endpoint
 
 
 
-def raster_fallback(lyr) -> dict:
-    """Simple colours used only when the server cannot draw the QGIS style: the layer's own min and max."""
-    r = lyr.renderer()
-    lo = hi = None
-    try:
-        if hasattr(r, "classificationMin"):
-            lo, hi = r.classificationMin(), r.classificationMax()
-        elif hasattr(r, "contrastEnhancement") and r.contrastEnhancement() is not None:
-            ce = r.contrastEnhancement(); lo, hi = ce.minimumValue(), ce.maximumValue()
-    except Exception:
-        lo = hi = None
-    if lo is None or hi is None or not hi > lo:
-        st = lyr.dataProvider().bandStatistics(1); lo, hi = st.minimumValue, st.maximumValue
-    out = {"rescale": f"{lo:g},{hi:g}"}
-    if hasattr(r, "classificationMin"):
-        out["colormap_name"] = "terrain"
-    return out
+raster_fallback = publisher.raster_fallback
+
+
+def _safe(fn, dock):
+    """Qt slot wrapper: an unexpected error is logged with its traceback and shown as one line, never as a Python error dialog."""
+    def wrapped(*a):
+        try:
+            return fn(*a)
+        except NexusError as e:
+            try:
+                dock.say(e.text, Qgis.MessageLevel.Warning)
+            except Exception:
+                pass
+        except Exception as e:
+            QgsMessageLog.logMessage(f"{type(e).__name__}: {e}\n{traceback.format_exc()}", LOG, Qgis.MessageLevel.Critical)
+            try:
+                dock.say(tr("fail"), Qgis.MessageLevel.Warning)
+            except Exception:
+                pass
+    return wrapped
+
+
+class PublishTask(QgsTask):
+    """Publishes prepared layers in the background. One layer never stops the others; nothing here raises."""
+
+    def __init__(self, desc, client, pid, jobs, scene, on_done):
+        super().__init__(desc, QgsTask.Flag.CanCancel)
+        self.client, self.pid, self.jobs, self.scene, self.on_done = client, pid, jobs, scene, on_done
+        self.results: list[dict] = []
+        self.exc: Exception | None = None
+
+    def run(self):  # worker thread
+        try:
+            n = max(1, len(self.jobs))
+            for i, job in enumerate(self.jobs):
+                if self.isCanceled():
+                    self.results.append({"error": PrepError("err_cancelled"), "title": job.title}); continue
+                fb = publisher.Feedback(lambda f, i=i: self.setProgress(100.0 * (i + f) / n), self.isCanceled)
+                try:
+                    r = publisher.run(self.client, self.pid, job, fb)
+                    if self.scene:
+                        try:
+                            self.client.bind(r["layer"]["id"], self.scene)
+                        except NexusError as e:
+                            r.setdefault("notes", []).append(f"Not added to scene {self.scene}: {e.code}")
+                    self.results.append(r)
+                except (PrepError, NexusError) as e:
+                    if isinstance(e, NexusError) and e.code == "cancelled":
+                        e = PrepError("err_cancelled")
+                    self.results.append({"error": e, "title": job.title})
+                finally:
+                    job.layer = None; job.renderer = None     # clones are freed in this thread
+            return True
+        except Exception as e:  # pragma: no cover - last resort
+            self.exc = e
+            QgsMessageLog.logMessage(f"publish task: {type(e).__name__}: {e}\n{traceback.format_exc()}", LOG, Qgis.MessageLevel.Critical)
+            return False
+
+    def finished(self, ok):  # main thread
+        try:
+            self.on_done(self)
+        except Exception as e:
+            QgsMessageLog.logMessage(f"publish finished: {type(e).__name__}: {e}", LOG, Qgis.MessageLevel.Critical)
+
 
 class TwinForgeDock(QDockWidget):
     def __init__(self, iface):
@@ -82,7 +131,8 @@ class TwinForgeDock(QDockWidget):
         self.publish_btn = QPushButton(tr("publish")); self.publish_btn.setStyleSheet(PRIMARY)
         self.progress = QProgressBar(); self.progress.setVisible(False)
         self.gpkg_btn = QPushButton(tr("gpkg_btn")); self.gpkg_btn.setStyleSheet(SECONDARY)
-        v.addWidget(self.publish_btn); v.addWidget(self.gpkg_btn); v.addWidget(self.progress)
+        self.cancel_btn = QPushButton(tr("cancel")); self.cancel_btn.setStyleSheet(SECONDARY); self.cancel_btn.setVisible(False)
+        v.addWidget(self.publish_btn); v.addWidget(self.gpkg_btn); v.addWidget(self.progress); v.addWidget(self.cancel_btn)
 
         # 4) result
         self.url = QLineEdit(); self.url.setReadOnly(True); self.url.setPlaceholderText(tr("url_ph"))
@@ -110,20 +160,21 @@ class TwinForgeDock(QDockWidget):
         sc = QScrollArea(); sc.setWidgetResizable(True); sc.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff); sc.setWidget(w)
         self.setWidget(sc)
 
-        self.connect_btn.clicked.connect(self.on_connect)
-        self.forget_btn.clicked.connect(self.on_forget)
-        self.publish_btn.clicked.connect(lambda: self.on_publish())
-        self.gpkg_btn.clicked.connect(lambda: self.on_publish_gpkg())
+        self.connect_btn.clicked.connect(_safe(self.on_connect, self))
+        self.forget_btn.clicked.connect(_safe(self.on_forget, self))
+        self.publish_btn.clicked.connect(_safe(lambda: self.on_publish(), self))
+        self.gpkg_btn.clicked.connect(_safe(lambda: self.on_publish_gpkg(), self))
+        self.cancel_btn.clicked.connect(_safe(self.on_cancel, self))
         self.copy_btn.clicked.connect(lambda: QApplication.clipboard().setText(self.url.text()))
-        self.open_btn.clicked.connect(self.on_open)
-        self.map_btn.clicked.connect(self.on_open_map)
-        self.refresh_btn.clicked.connect(self.refresh_remote)
-        self.add_btn.clicked.connect(self.on_add_remote)
-        self.project.currentIndexChanged.connect(lambda *_: self.refresh_remote())
-        self.layers.itemSelectionChanged.connect(self._fill_fields)
-        QgsProject.instance().layersAdded.connect(lambda *_: self.refresh_layers())
-        QgsProject.instance().layersRemoved.connect(lambda *_: self.refresh_layers())
-        self.timer = QTimer(self); self.timer.setInterval(60_000); self.timer.timeout.connect(self._sync_tick); self.timer.start()
+        self.open_btn.clicked.connect(_safe(self.on_open, self))
+        self.map_btn.clicked.connect(_safe(self.on_open_map, self))
+        self.refresh_btn.clicked.connect(_safe(self.refresh_remote, self))
+        self.add_btn.clicked.connect(_safe(self.on_add_remote, self))
+        self.project.currentIndexChanged.connect(_safe(lambda *_: self.refresh_remote(), self))
+        self.layers.itemSelectionChanged.connect(_safe(self._fill_fields, self))
+        QgsProject.instance().layersAdded.connect(_safe(lambda *_: self.refresh_layers(), self))
+        QgsProject.instance().layersRemoved.connect(_safe(lambda *_: self.refresh_layers(), self))
+        self.timer = QTimer(self); self.timer.setInterval(60_000); self.timer.timeout.connect(_safe(self._sync_tick, self)); self.timer.start()
         self.refresh_layers()
         saved = keystore.load_key()
         if saved:
@@ -214,83 +265,16 @@ class TwinForgeDock(QDockWidget):
                     out.append(lyr)
         return out
 
-    def _export_vector(self, lyr: QgsVectorLayer) -> bytes:
-        return vector_geojson(lyr)
-
     def _publish_one(self, lyr) -> dict:
+        """Synchronous publish of one layer (scripts and tests); the panel uses PublishTask."""
         assert self.client is not None
-        pid = self.project.currentData()
-        name = safe_layer_name(lyr.name())
-        if isinstance(lyr, QgsVectorLayer):
-            data = self._export_vector(lyr)
-            avail = server_fields(data)
-            label, label_expr = None, False
-            try:
-                if lyr.labelsEnabled() and lyr.labeling() is not None and hasattr(lyr.labeling(), "settings"):
-                    st = lyr.labeling().settings(); label, label_expr = st.fieldName, bool(st.isExpression)
-            except Exception:
-                label = None
-            style = export_style(lyr.renderer(), label_field=label, label_is_expression=label_expr,
-                                 extrusion_field=self.extrude.currentData() or None,
-                                 popup_fields=[(f.name(), lyr.attributeDisplayName(i)) for i, f in enumerate(lyr.fields())][:12],
-                                 title_field=label, available_fields=avail)
-            for x in style.get("reduced", []):
-                QgsMessageLog.logMessage(f"{lyr.name()}: style: {x}", LOG, Qgis.MessageLevel.Info)
-            try:
-                qf = self.layer_qml(lyr)
-            except Exception:
-                qf = None
-            try:
-                res = self.client.publish_vector(pid, name, lyr.name(), data, style)
-            except NexusError as e:
-                if e.code != "style_invalid":
-                    raise
-                QgsMessageLog.logMessage(f"{lyr.name()}: server refused the style ({e.message}); publishing with one colour.",
-                                         LOG, Qgis.MessageLevel.Warning)
-                res = self.client.publish_vector(pid, name, lyr.name(), data,
-                                                 minimal_style(style, f"Server refused the style: {e.message}"))
-            if self._send_qml(self.client, res["layer"]["id"], qf, lyr.name()):
-                try:
-                    res["stream"]["urls"] = self.client.stream_link(res["layer"]["id"])["urls"]
-                except NexusError:
-                    pass
-            return res
-        k = layer_kind(lyr)
-        if k == "service":
-            raise PrepError("err_service", service_url(lyr))
-        if k == "image":   # mesh, point cloud, vector tiles, other raster providers: drawn with their QGIS style
-            cog = image_cog(lyr)
-            QgsMessageLog.logMessage(f"{lyr.name()}: published as an image drawn with its QGIS style", LOG, Qgis.MessageLevel.Info)
-            return self.client.publish_raster(pid, name, lyr.name(), cog, {})
-        if k != "raster":
-            raise PrepError("err_unsupported", lyr.providerType())
-        cog = raster_cog(lyr)
-        render = {}
-        if lyr.bandCount() == 1:
-            render = raster_fallback(lyr)
-        try:
-            qf = self.layer_qml(lyr)
-        except Exception:
-            qf = None
-        res = self.client.publish_raster(pid, name, lyr.name(), cog, render)
-        if self._send_qml(self.client, res["layer"]["id"], qf, lyr.name()):
-            try:
-                res["stream"]["urls"] = self.client.stream_link(res["layer"]["id"])["urls"]
-            except (NexusError, KeyError, TypeError):
-                pass
-        return res
+        return publisher.run(self.client, self.project.currentData(), publisher.prepare(lyr, self.extrude.currentData() or None),
+                             publisher.Feedback())
 
     @staticmethod
     def layer_qml(lyr) -> tuple[str, dict[str, str]]:
         """QML of the layer's symbology and labels, plus QGIS field name -> TwinForge Engine column name."""
-        from qgis.core import QgsMapLayer, QgsReadWriteContext
-        from qgis.PyQt.QtXml import QDomDocument
-        C = QgsMapLayer.StyleCategory
-        cats = C.Symbology | C.Labeling | C.Rendering | C.Diagrams
-        doc = QDomDocument()
-        lyr.exportNamedStyle(doc, QgsReadWriteContext(), cats)
-        fields = lyr.fields() if hasattr(lyr, "fields") else []
-        return doc.toString(), {f.name(): server_name(f.name()) for f in fields}
+        return publisher.layer_qml(lyr)
 
     def _send_qml(self, client, lid: str, qml_fields, title: str) -> bool:
         if not qml_fields:
@@ -336,7 +320,8 @@ class TwinForgeDock(QDockWidget):
                 name = f"{base}_{k}"; k += 1
             used.add(name)
             try:
-                self._gpkg_qml[name] = self.layer_qml(lyr)
+                q, fm = self.layer_qml(lyr)
+                self._gpkg_qml[name] = (fix_qml(q, lyr, lambda m, n=n: QgsMessageLog.logMessage(f"{n}: style: {m}", LOG, Qgis.MessageLevel.Info)), fm)
             except Exception:
                 pass
             plan.append({"source": n, "name": name, "title": n, "style": style})
@@ -354,11 +339,13 @@ class TwinForgeDock(QDockWidget):
             taken = {L.get("name") for L in self.client.layers(self.project.currentData())}
         except NexusError:
             taken = set()
+        if self._task_running():
+            return self.say(tr("busy"), Qgis.MessageLevel.Warning)
         plan = self.gpkg_plan(path, taken)
         if not plan:
             return self.say(tr("gpkg_none"), Qgis.MessageLevel.Warning)
         pid = self.project.currentData(); client = self.client; qml = dict(self._gpkg_qml)
-        self.publish_btn.setEnabled(False); self.gpkg_btn.setEnabled(False); self.progress.setVisible(True); self.progress.setRange(0, 100)
+        self._busy(True)
 
         def run(task):
             uid = client.gpkg_upload(pid, path, progress=lambda f: task.setProgress(90 * f), cancelled=task.isCanceled)
@@ -369,8 +356,10 @@ class TwinForgeDock(QDockWidget):
             return res
 
         def done(exc, res=None):
-            self.publish_btn.setEnabled(True); self.gpkg_btn.setEnabled(True); self.progress.setVisible(False)
+            self._busy(False)
             self.last_error = exc
+            if isinstance(exc, NexusError) and exc.code == "cancelled":
+                return self.say(tr("cancelled"), Qgis.MessageLevel.Warning)
             if exc:
                 QgsMessageLog.logMessage(f"GeoPackage publish failed: {getattr(exc, 'code', '')} {getattr(exc, 'message', '') or exc}", LOG, Qgis.MessageLevel.Warning)
                 return self.say(exc.text if isinstance(exc, NexusError) else tr("fail"), Qgis.MessageLevel.Warning)
@@ -389,68 +378,98 @@ class TwinForgeDock(QDockWidget):
             self.say(msg, Qgis.MessageLevel.Info if ok else Qgis.MessageLevel.Warning)
             self.refresh_remote()
 
-        task = QgsTask.fromFunction(tr("gpkg_task"), run, on_finished=done)
+        task = QgsTask.fromFunction(tr("gpkg_task"), run, on_finished=_safe(done, self))
         self._gpkg_task = task
         QgsApplication.taskManager().addTask(task)
+        task.progressChanged.connect(lambda v: self.progress.setValue(int(v)))
 
     def on_publish(self, layers=None):
         if not self.client or self.project.currentData() is None or not self.can_publish():
             return self.say(tr("need_connect") if self.can_publish() or not self.client else tr("read_only"), Qgis.MessageLevel.Warning)
+        if self._task_running():
+            return self.say(tr("busy"), Qgis.MessageLevel.Warning)
         todo = layers or self._checked()
         if not todo:
             return self.say(tr("need_layer"), Qgis.MessageLevel.Warning)
-        self.publish_btn.setEnabled(False); self.progress.setVisible(True); self.progress.setRange(0, 100)
+        # main thread, fast: styles read and layers cloned, so the background task never touches the project
+        extr = self.extrude.currentData() or None
+        jobs = [publisher.prepare(lyr, extr) for lyr in todo]
+        self._busy(True)
+        task = PublishTask(tr("publish_task"), self.client, self.project.currentData(), jobs, self.scene.text().strip(), self._published)
+        self._task = task
+        QgsApplication.taskManager().addTask(task)
+        task.progressChanged.connect(lambda v: self.progress.setValue(int(v)))
 
-        def run(task):
-            res = []
-            for i, lyr in enumerate(todo):
-                try:
-                    res.append(self._publish_one(lyr))
-                except (PrepError, NexusError) as e:   # one layer never stops the others
-                    res.append({"error": e, "title": lyr.name()})
-                task.setProgress(100 * (i + 1) / len(todo))
-            return res
+    def _task_running(self) -> bool:
+        for t in (getattr(self, "_task", None), getattr(self, "_gpkg_task", None)):
+            try:
+                if t is not None and t.status() in (QgsTask.TaskStatus.Queued, QgsTask.TaskStatus.Running, QgsTask.TaskStatus.OnHold):
+                    return True
+            except RuntimeError:   # task object already deleted by QGIS
+                pass
+        return False
 
-        def done(exc, res=None):
-            self.publish_btn.setEnabled(True); self.progress.setVisible(False)
-            self.last_error = exc
-            if exc:
-                QgsMessageLog.logMessage(f"publish failed: {type(exc).__name__}: {getattr(exc, 'code', '')} {getattr(exc, 'message', '') or exc}", LOG, Qgis.MessageLevel.Warning)
-                return self.say(exc.text if isinstance(exc, NexusError) else tr("fail"), Qgis.MessageLevel.Warning)
+    def _busy(self, on: bool):
+        self.publish_btn.setEnabled(not on and self.can_publish()); self.gpkg_btn.setEnabled(not on)
+        self.progress.setVisible(on); self.progress.setRange(0, 100); self.progress.setValue(0)
+        self.cancel_btn.setVisible(on)
+
+    def on_cancel(self):
+        for t in (getattr(self, "_task", None), getattr(self, "_gpkg_task", None)):
+            try:
+                if t is not None:
+                    t.cancel()
+            except RuntimeError:
+                pass
+        self.say(tr("cancelling"))
+
+    def _published(self, task: "PublishTask"):
+        """Main thread, after the task. Never raises."""
+        try:
+            self._busy(False)
+            self.last_error = task.exc
+            if task.exc is not None:
+                QgsMessageLog.logMessage(f"publish failed: {type(task.exc).__name__}: {task.exc}", LOG, Qgis.MessageLevel.Warning)
+                return self.say(tr("fail"), Qgis.MessageLevel.Warning)
+            res = task.results
             bad = [r for r in res if "error" in r]
+            cancelled = [r for r in bad if getattr(r["error"], "code", "") in ("err_cancelled", "cancelled")]
             for r in bad:
                 e = r["error"]
                 QgsMessageLog.logMessage(f"{r['title']}: not published ({getattr(e, 'code', '')} {getattr(e, 'detail', '') or getattr(e, 'message', '')})",
                                          LOG, Qgis.MessageLevel.Warning)
-            res = [r for r in res if "error" not in r]
-            if not res:
+            ok = [r for r in res if "error" not in r]
+            for r in ok:
+                for x in r.get("notes") or []:
+                    QgsMessageLog.logMessage(f"{r.get('layer', {}).get('title') or r.get('layer', {}).get('name', '')}: style: {x}", LOG, Qgis.MessageLevel.Info)
+            if not ok:
+                if cancelled and len(cancelled) == len(bad):
+                    return self.say(tr("cancelled"), Qgis.MessageLevel.Warning)
                 return self.say(self._err_text(bad[0]), Qgis.MessageLevel.Warning)
-            last = res[-1]
+            last = ok[-1]
             self.last_layer_id = last["layer"]["id"]
-            self.last_urls = last["stream"]["urls"]
+            self.last_urls = (last.get("stream") or {}).get("urls") or {}
             self.url.setText(self.last_urls.get("mvt") or self.last_urls.get("xyz") or "")
-            reduced = [x for r in res for x in (r.get("styleReduced") or [])]
-            if self.scene.text().strip():
-                for r in res:
-                    self.client.bind(r["layer"]["id"], self.scene.text().strip())
-            msg = tr("published", n=len(res))
+            msg = tr("published", n=len(ok))
             if bad:
                 msg += "\n" + tr("some_failed", n=len(bad)) + " " + self._err_text(bad[0])
-            if reduced:
-                msg += "\n" + tr("reduced", n=len(reduced))
+            notes = sum(len(r.get("notes") or []) for r in ok)
+            if notes:
+                msg += "\n" + tr("reduced", n=notes)
             self.say(msg)
             self.refresh_remote()
-
-        task = QgsTask.fromFunction(tr("publish_task"), run, on_finished=done)
-        QgsApplication.taskManager().addTask(task)
-        self._task = task
+        except Exception as e:
+            QgsMessageLog.logMessage(f"after publish: {type(e).__name__}: {e}\n{traceback.format_exc()}", LOG, Qgis.MessageLevel.Critical)
+            self.say(tr("fail"), Qgis.MessageLevel.Warning)
 
     @staticmethod
     def _err_text(r: dict) -> str:
         e = r["error"]
         if isinstance(e, PrepError):
             return tr(e.code, name=r["title"], url=e.detail if e.code == "err_service" else "")
-        return f"{r['title']}: {e.text}"
+        if isinstance(e, NexusError):
+            return f"{r['title']}: {e.text}"
+        return f"{r['title']}: {tr('fail')}"
 
     def on_open(self):
         if not (self.client and self.last_layer_id and self.scene.text().strip()):
@@ -511,7 +530,7 @@ class TwinForgeDock(QDockWidget):
 
     # -------------------------------------------------------------- auto sync
     def _sync_tick(self):
-        if not (self.autosync.isChecked() and self.client and self._dirty):
+        if not (self.autosync.isChecked() and self.client and self._dirty) or self._task_running():
             return
         layers = [QgsProject.instance().mapLayer(i) for i in list(self._dirty)]
         self._dirty.clear()
@@ -519,3 +538,9 @@ class TwinForgeDock(QDockWidget):
 
     def shutdown(self):
         self.timer.stop()
+        for t in (getattr(self, "_task", None), getattr(self, "_gpkg_task", None)):
+            try:
+                if t is not None:
+                    t.cancel()
+            except RuntimeError:
+                pass

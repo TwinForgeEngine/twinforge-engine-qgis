@@ -14,12 +14,30 @@ from __future__ import annotations
 import json
 import math
 import re
+import threading
 from typing import Any, Callable, Iterable
 
 FIELD = re.compile(r"^[a-z_][a-z0-9_]{0,40}$")
 FALLBACK = {"color": "#8AA8A1", "outline": "#1A3D38"}
 SKIP_FIELDS = ("gid", "geom", "updated_at", "updated_by")
 MAX_CLASSES = 64
+BAKED_FIELD = "_tf_color"       # per-feature colour computed by QGIS, for styles that need expressions
+_STATE = threading.local()
+
+
+def _inexact() -> None:
+    _STATE.inexact = True
+
+
+def _dd_color(sl: Any) -> bool:
+    """A symbol layer whose fill or stroke colour comes from an expression / field."""
+    try:
+        from qgis.core import QgsSymbolLayer
+        P = QgsSymbolLayer.Property
+        props = _call(sl, "dataDefinedProperties")
+        return any(props.isActive(getattr(P, n)) for n in ("FillColor", "StrokeColor") if hasattr(P, n))
+    except Exception:
+        return False
 
 
 # ------------------------------------------------------------------ fields as the server sees them
@@ -68,7 +86,11 @@ def _layer_colors(sl: Any, note: Callable[[str], None], where: str) -> tuple[str
     generator, centroid fill, ...) are followed."""
     lt = str(_call(sl, "layerType") or "")
     if _call(_call(sl, "dataDefinedProperties"), "hasActiveProperties"):
-        note(f"{where}: data-defined properties ({lt or 'symbol layer'}) use the base colour.")
+        if _dd_color(sl):
+            _inexact()
+            note(f"{where}: colour comes from an expression; each feature's colour is computed by QGIS and sent with the data.")
+        else:
+            note(f"{where}: data-defined size / offset ({lt or 'symbol layer'}) is drawn exactly by TwinForge Map; TwinForge Engine 3D uses the base value.")
     sub = _call(sl, "subSymbol")
     fill = _hex(_call(sl, "fillColor")) or _hex(_call(sl, "color"))
     stroke = _hex(_call(sl, "strokeColor"))
@@ -77,7 +99,7 @@ def _layer_colors(sl: Any, note: Callable[[str], None], where: str) -> tuple[str
         sf, so = _symbol_colors_raw(sub, note, f"{where} > {lt}")
         fill, stroke = sf or fill, so or stroke
     if lt in ("GradientFill", "ShapeburstFill", "RasterFill", "SVGFill", "LinePatternFill", "PointPatternFill"):
-        note(f"{where}: {lt} is shown as one colour.")
+        note(f"{where}: {lt} is drawn exactly by TwinForge Map; TwinForge Engine 3D shows its main colour.")
     return fill, stroke
 
 
@@ -116,11 +138,25 @@ def symbol_colors(sym: Any, note: Callable[[str], None] = lambda m: None, where:
 
 
 def _opacity(sym: Any) -> float:
+    """Symbol opacity x the alpha of its main fill colour (a fill of 50 % alpha looks 50 % transparent)."""
     try:
         v = float(sym.opacity())
-        return round(v, 2) if 0 <= v <= 1 else 0.85
+        if not 0 <= v <= 1:
+            return 0.85
     except Exception:
         return 0.85
+    try:
+        for i in range(int(sym.symbolLayerCount())):
+            sl = sym.symbolLayer(i)
+            if sl is None or _call(sl, "enabled") is False:
+                continue
+            c = _call(sl, "fillColor") if _call(sl, "fillColor") is not None else _call(sl, "color")
+            if c is not None and c.isValid():
+                v *= c.alphaF()
+            break
+    except Exception:
+        pass
+    return round(max(0.05, min(1.0, v)), 2)
 
 
 def _json_value(v: Any) -> Any:
@@ -237,18 +273,25 @@ def _render(renderer, out, note, fields_ok, depth=0):
     if rtype == "categorizedSymbol":
         field = fields_ok(_call(renderer, "classAttribute"), "Categories")
         classes = _categorized(renderer, field, note, out)
+        if not field and classes:
+            _inexact()
         if field and classes:
             if len(classes) > MAX_CLASSES:
-                note(f"Only the first {MAX_CLASSES} classes are kept.")
+                _inexact()
+                note(f"More than {MAX_CLASSES} classes: each feature's colour is computed by QGIS and sent with the data.")
             out.update(renderer="categorized", field=field, classes=classes[:MAX_CLASSES])
-            out["opacity"] = _opacity(_call((_call(renderer, "categories") or [None])[0], "symbol"))
+            cats = _call(renderer, "categories") or [None]      # keep the list alive while its symbol is read
+            out["opacity"] = _opacity(_call(cats[0], "symbol"))
             return
     elif rtype == "graduatedSymbol":
         field = fields_ok(_call(renderer, "classAttribute"), "Ranges")
         rngs = _graduated(renderer, note)
+        if not field and rngs:
+            _inexact()
         if field and rngs:
             out.update(renderer="graduated", field=field, ranges=rngs[:MAX_CLASSES])
-            out["opacity"] = _opacity(_call((_call(renderer, "ranges") or [None])[0], "symbol"))
+            rgs = _call(renderer, "ranges") or [None]
+            out["opacity"] = _opacity(_call(rgs[0], "symbol"))
             return
     elif rtype == "RuleRenderer":
         field, classes, else_cols, first, simple, n = _rules(renderer, note)
@@ -259,7 +302,8 @@ def _render(renderer, out, note, fields_ok, depth=0):
             note(f"Rule-based style ({n} rules) carried over as categories on '{f}'.")
             out.update(renderer="categorized", field=f, classes=classes[:MAX_CLASSES])
             return
-        note(f"Rule-based style with expressions ({n} rules) is shown in one colour (เร็วๆ นี้).")
+        _inexact()
+        note(f"Rule-based style with expressions ({n} rules): each feature's colour is computed by QGIS and sent with the data.")
         out.update(renderer="single", single=first or dict(out["fallback"]))
         return
     elif rtype == "25dRenderer":
@@ -271,7 +315,7 @@ def _render(renderer, out, note, fields_ok, depth=0):
     elif rtype == "heatmapRenderer":
         ramp = _call(renderer, "colorRamp")
         c = _hex(_call(ramp, "color2")) or _hex(_call(ramp, "color1"))
-        note("Heatmap is shown as points in one colour (เร็วๆ นี้).")
+        note("Heatmap: TwinForge Map draws it with QGIS exactly; TwinForge Engine 3D shows the points in the ramp's main colour.")
         if c:
             out.update(renderer="single", single={"color": c, "outline": c})
             return
@@ -282,7 +326,8 @@ def _render(renderer, out, note, fields_ok, depth=0):
         out.update(renderer="single", single=symbol_colors(sym, note, "single symbol"), opacity=_opacity(sym))
         return
     else:
-        note(f"Renderer '{rtype}' is not carried over yet (เร็วๆ นี้); using one colour.")
+        _inexact()
+        note(f"Renderer '{rtype}': TwinForge Map draws it with QGIS exactly; each feature's colour is computed by QGIS for TwinForge Engine 3D.")
     # fallback for this renderer only: first symbol we can find, else the fallback colour
     sym = None
     try:
@@ -296,7 +341,8 @@ def _render(renderer, out, note, fields_ok, depth=0):
 
 def export_style(renderer: Any, *, label_field: str | None = None, extrusion_field: str | None = None,
                  popup_fields: Iterable[tuple[str, str]] | None = None, title_field: str | None = None,
-                 available_fields: Iterable[str] | None = None, label_is_expression: bool = False) -> dict[str, Any]:
+                 available_fields: Iterable[str] | None = None, label_is_expression: bool = False,
+                 layer_opacity: float = 1.0) -> dict[str, Any]:
     """`available_fields`: field names the server will see (server_fields(geojson)); when given, any style
     reference to another field is dropped with a note instead of making the server refuse the style."""
     reduced: list[str] = []
@@ -322,6 +368,7 @@ def export_style(renderer: Any, *, label_field: str | None = None, extrusion_fie
         return f
 
     out: dict[str, Any] = {"version": 1, "fallback": dict(FALLBACK), "opacity": 0.85}
+    _STATE.inexact = False
     try:
         _render(renderer, out, note, fields_ok)
     except Exception as e:  # last resort, should not happen
@@ -350,8 +397,42 @@ def export_style(renderer: Any, *, label_field: str | None = None, extrusion_fie
         t = server_name(title_field) if title_field and not label_is_expression else None
         if t and FIELD.match(t) and (avail is None or t in avail):
             out["popup"]["title"] = t
+    try:
+        lo = float(layer_opacity)
+        if 0 <= lo < 1:
+            out["opacity"] = round(max(0.05, out.get("opacity", 0.85) * lo), 2)
+    except (TypeError, ValueError):
+        pass
+    out["_inexact"] = bool(getattr(_STATE, "inexact", False))
     out["reduced"] = reduced[:20]
     return out
+
+
+def baked_style(base: dict[str, Any], colors: list[tuple[str, str, str]]) -> dict[str, Any]:
+    """Categorized style on BAKED_FIELD from per-feature (fill, outline, label) colours computed by QGIS.
+    More than MAX_CLASSES distinct colours are merged to the nearest of MAX_CLASSES."""
+    from collections import Counter
+    fills = Counter(c[0] for c in colors)
+    if not fills:
+        return base
+    outline: dict[str, Counter] = {}
+    label: dict[str, str] = {}
+    for f, o, lb in colors:
+        outline.setdefault(f, Counter())[o or f] += 1
+        if lb and f not in label:
+            label[f] = lb
+    keep = [c for c, _ in fills.most_common(MAX_CLASSES)]
+    out = {k: v for k, v in base.items() if k not in ("single", "classes", "ranges", "field", "_inexact")}
+    out.update(renderer="categorized", field=BAKED_FIELD,
+               classes=[{"value": c, "label": str(label.get(c) or c)[:80], "color": c, "outline": outline[c].most_common(1)[0][0]} for c in keep])
+    return out
+
+
+def nearest_color(c: str, palette: list[str]) -> str:
+    def rgb(h):
+        return int(h[1:3], 16), int(h[3:5], 16), int(h[5:7], 16)
+    a = rgb(c)
+    return min(palette, key=lambda p: sum((x - y) ** 2 for x, y in zip(a, rgb(p))))
 
 
 def minimal_style(base: dict[str, Any], why: str) -> dict[str, Any]:

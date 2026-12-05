@@ -170,7 +170,7 @@ def test_line_symbol_layers_arrow_marker_line_geometry_generator_and_data_define
     s2 = QgsLineSymbol.createSimple({"color": "#E67E22"})
     s2.symbolLayer(0).setDataDefinedProperty(prop("StrokeColor"), QgsProperty.fromExpression("if(\"lanes\">2,'red','blue')"))
     st, n, _ = check(layer("line"), QgsSingleSymbolRenderer(s2))
-    assert n["single"]["color"] == "#E67E22" and any("data-defined" in r for r in st["reduced"])
+    assert n["single"]["color"] == "#E67E22" and any("expression" in r for r in st["reduced"]) and st["_inexact"]
 
 
 def test_fill_symbol_layers_gradient_shapeburst_svg_line_pattern():

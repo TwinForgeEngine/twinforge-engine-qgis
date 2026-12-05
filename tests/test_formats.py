@@ -208,7 +208,9 @@ def test_point_cloud_is_drawn_with_its_style(tmp_path):
     lyr.setCrs(QgsCoordinateReferenceSystem("EPSG:32647"))
     for _ in range(100):   # QGIS indexes LAS/LAZ to COPC in the background first
         QgsApplication.processEvents()
-        if lyr.dataProvider().index() and lyr.dataProvider().index().isValid():
+        dp = lyr.dataProvider()
+        idx = dp.index() if hasattr(dp, "index") else None   # QGIS 3.40 has no index() in Python
+        if (idx is not None and idx.isValid()) or (idx is None and dp.pointCount() > 0):
             break
         time.sleep(0.1)
     assert P.kind(lyr) == "image"
